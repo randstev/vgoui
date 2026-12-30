@@ -23,6 +23,23 @@ func main() {
 }
 ```
 
+## Install
+
+```
+go get github.com/randstev/vgoui@latest
+```
+
+Go 1.26 or newer; no C compiler. On Linux a program needs an X server (or
+XWayland) and libX11 when it runs, not when it is built; Wayland alone is a
+trial.
+
+**Status**: before version 1.0 the API may change between minor versions
+(0.1 to 0.2). [State](#state) tells what works on each system.
+
+## Try it
+
+In a clone of the repository:
+
 ```
 go run .              the launcher of the examples
 go run . showcase     one example: hello, showcase, data, charts, chat, logs, kanban,
@@ -262,4 +279,9 @@ cannot place its windows, keep one above the rest or take hotkeys
 
 On a Mac the menus of `MenuBar` are in the system's menu bar.
 
-Not yet: a window laid out from right to left.
+## License
+
+[MIT](LICENSE). The embedded fonts are under the SIL Open Font License 1.1
+([Noto Sans](ui/fonts/NotoSans-OFL.txt),
+[JetBrains Mono](ui/fonts/JetBrainsMono-OFL.txt)): they are part of every
+program built with the library, so pass their licenses on with it.
