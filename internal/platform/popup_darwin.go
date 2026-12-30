@@ -1,0 +1,360 @@
+package platform
+
+import (
+	"image"
+	"math"
+	"sync"
+
+	"github.com/ebitengine/purego/objc"
+)
+
+const (
+	nsWindowStyleMaskBorderless = 0
+	nsPopUpMenuWindowLevel      = 101
+)
+
+var (
+	selSetLevel              = objc.RegisterName("setLevel:")
+	selSetIgnoresMouseEvents = objc.RegisterName("setIgnoresMouseEvents:")
+	selSetHasShadow          = objc.RegisterName("setHasShadow:")
+	selSetReleasedWhenClosed = objc.RegisterName("setReleasedWhenClosed:")
+	selOrderFront            = objc.RegisterName("orderFront:")
+	selOrderOut              = objc.RegisterName("orderOut:")
+	selAcceptsFirstMouse     = objc.RegisterName("acceptsFirstMouse:")
+	selWorksWhenModal        = objc.RegisterName("worksWhenModal")
+
+	xgPopupViewClass     objc.Class
+	xgPopupWindowClass   objc.Class
+	xgPopupViewClassOnce sync.Once
+)
+
+// popupWindow is a borderless NSWindow: borderless windows can't become key,
+// so showing it never takes focus from the owner. It isn't in cocoaWindows
+// and has no delegate, so none of the window close/app quit logic sees it.
+// Like the rest of the Cocoa code, it's only touched on the main thread.
+type popupWindow struct {
+	popupCallbacks
+
+	owner  windowId
+	win    objc.ID
+	view   objc.ID
+	closed bool
+	// cursor is set on every mouse move over the popup: NSCursor is global,
+	// and nothing else sets it while the mouse is over the popup
+	cursor MouseCursor
+}
+
+// Keyed by the popup's content view, which drawRect: gets as self.
+// Main thread only, like cocoaWindows.
+var popups = map[objc.ID]*popupWindow{}
+
+// popupNative is an NSWindow of a popup with its content view.
+type popupNative struct {
+	win  objc.ID
+	view objc.ID
+}
+
+// freePopupNatives are the windows of closed popups, hidden and ready for
+// the next CreatePopupWindow. Closed windows can't be released (see close),
+// so reusing them keeps their number at the most popups ever open at once
+// instead of growing with every closed form. Main thread only.
+var freePopupNatives []popupNative
+
+func createPopupWindow(owner Window, interactive bool) PopupWindow {
+	o, ok := owner.(*nativeWindow)
+	if !ok || o == nil {
+		return nil
+	}
+	xgPopupViewClassOnce.Do(registerPopupViewClass)
+	if xgPopupViewClass == 0 || xgPopupWindowClass == 0 {
+		return nil
+	}
+
+	// A new popupWindow even for a reused NSWindow: whoever closed the old
+	// one may still hold it, and its methods must stay no-ops
+	p := &popupWindow{owner: o.hwnd}
+	runOnMainSync(func() {
+		native := takePopupNative()
+		// A tooltip lets the mouse through to the owner, which keeps its
+		// hover state
+		native.win.Send(selSetIgnoresMouseEvents, !interactive)
+
+		p.win = native.win
+		p.view = native.view
+		popups[native.view] = p
+	})
+	return p
+}
+
+// takePopupNative reuses the window of a closed popup or creates one.
+func takePopupNative() popupNative {
+	if n := len(freePopupNatives); n > 0 {
+		native := freePopupNatives[n-1]
+		freePopupNatives = freePopupNatives[:n-1]
+		return native
+	}
+
+	var native popupNative
+	withAutoreleasePool(func() {
+		frame := nsRect{nsPoint{0, 0}, nsSize{1, 1}}
+		win := objc.ID(xgPopupWindowClass).Send(selAlloc)
+		win = win.Send(selInitWithContentRectStyleMaskBackingDefer, frame, nsWindowStyleMaskBorderless, nsBackingStoreBuffered, false)
+		win.Send(selSetReleasedWhenClosed, false)
+		useSRGB(win)
+		// It comes to the space its owner is in, over one that covers the
+		// screen too, and is no window to switch to
+		const moveToActiveSpace, transient, ignoresCycle, fullScreenAuxiliary = 1 << 1, 1 << 3, 1 << 6, 1 << 8
+		win.Send(selSetCollectionBehavior, uint(moveToActiveSpace|transient|ignoresCycle|fullScreenAuxiliary))
+		win.Send(selSetLevel, nsPopUpMenuWindowLevel)
+		win.Send(selSetHasShadow, true)
+
+		view := objc.ID(xgPopupViewClass).Send(selAlloc).Send(selInitWithFrame, frame)
+		win.Send(selSetContentView, view)
+		view.Send(selRelease) // the window keeps it
+
+		native = popupNative{win: win, view: view}
+	})
+	return native
+}
+
+func registerPopupViewClass() {
+	cls, err := objc.RegisterClass(
+		"XGPopupView",
+		objc.GetClass("NSView"),
+		nil, nil,
+		[]objc.MethodDef{
+			{Cmd: selIsFlipped, Fn: xgViewIsFlipped},
+			{Cmd: selDrawRect, Fn: xgPopupViewDrawRect},
+			{Cmd: selViewDidChangeBackingProperties, Fn: xgViewDidChangeBackingProperties},
+			// The popup never becomes key, so without this the first click
+			// would only be used to "activate" it
+			{Cmd: selAcceptsFirstMouse, Fn: xgPopupViewAcceptsFirstMouse},
+			{Cmd: selMouseDown, Fn: xgPopupViewMouseDown},
+			{Cmd: selRightMouseDown, Fn: xgPopupViewRightMouseDown},
+			{Cmd: selOtherMouseDown, Fn: xgPopupViewOtherMouseDown},
+			{Cmd: selMouseUp, Fn: xgPopupViewMouseUp},
+			{Cmd: selRightMouseUp, Fn: xgPopupViewRightMouseUp},
+			{Cmd: selOtherMouseUp, Fn: xgPopupViewOtherMouseUp},
+			{Cmd: selMouseMoved, Fn: xgPopupViewMouseMoved},
+			{Cmd: selMouseDragged, Fn: xgPopupViewMouseMoved},
+			{Cmd: selRightMouseDragged, Fn: xgPopupViewMouseMoved},
+			{Cmd: selOtherMouseDragged, Fn: xgPopupViewMouseMoved},
+			{Cmd: selMouseExited, Fn: xgPopupViewMouseExited},
+			{Cmd: selScrollWheel, Fn: xgPopupViewScrollWheel},
+			{Cmd: selUpdateTrackingAreas, Fn: xgViewUpdateTrackingAreas},
+			// what is in it is the owner's (see access_darwin.go)
+			{Cmd: selAccHitTest, Fn: xgAccHitTest},
+		},
+	)
+	if err != nil {
+		return
+	}
+	xgPopupViewClass = cls
+
+	// A plain NSWindow ignores clicks while the app is running an app-modal
+	// session (a panel of the system) for a different window, which is how
+	// context menus/comboboxes/custom popups opened from a modal dialog
+	// ended up dead on macOS. Overriding worksWhenModal, like AppKit's own
+	// NSMenu windows do, keeps popups interactive during that modal session.
+	winCls, err := objc.RegisterClass(
+		"XGPopupWindow",
+		clsNSWindow,
+		nil, nil,
+		[]objc.MethodDef{
+			{Cmd: selWorksWhenModal, Fn: xgPopupWindowWorksWhenModal},
+			{Cmd: selAccIsElement, Fn: xgPopupWindowIsElement},
+		},
+	)
+	if err != nil {
+		return
+	}
+	xgPopupWindowClass = winCls
+}
+
+func xgPopupWindowWorksWhenModal(_ objc.ID, _ objc.SEL) bool { return true }
+
+// the readers are not told of a window more
+func xgPopupWindowIsElement(_ objc.ID, _ objc.SEL) bool { return false }
+
+// closePopupsOf closes the popups of a window that is closing.
+// Called on the main thread from xgWindowWillClose.
+func closePopupsOf(owner windowId) {
+	for _, p := range popups {
+		if p.owner == owner {
+			p.close()
+		}
+	}
+}
+
+// xgPopupViewDrawRect: see xgViewDrawRect for the flattened NSRect args
+// and why the Go buffer needs no release callback.
+func xgPopupViewDrawRect(self objc.ID, _ objc.SEL, _, _, _, _ float64) {
+	p, ok := popups[self]
+	if !ok {
+		return
+	}
+
+	bounds := objc.Send[nsRect](self, selBounds)
+	width := int(math.Max(1, math.Floor(bounds.Size.Width)))
+	height := int(math.Max(1, math.Floor(bounds.Size.Height)))
+	// In the screen's pixels, as xgViewDrawRect
+	p.scale = backingScale(p.win)
+	pixelW, pixelH := scaledSize(width, height, p.scale)
+	stride := pixelW * 4
+	dataSize := stride * pixelH
+
+	buf := make([]byte, dataSize)
+	img := &image.RGBA{
+		Pix:    buf,
+		Stride: stride,
+		Rect:   image.Rect(0, 0, pixelW, pixelH),
+	}
+	for i := 3; i < dataSize; i += 4 {
+		buf[i] = 255 // opaque black
+	}
+	if p.onPaint != nil {
+		p.onPaint(img)
+	}
+
+	ctx := objc.Send[uintptr](objc.ID(clsNSGraphicsContext).Send(selCurrentContext), selCGContext)
+	colorSpace := cgColorSpaceCreateDeviceRGB()
+	cgImg := newCGImageRGBA(buf, pixelW, pixelH, colorSpace)
+
+	dest := nsRect{bounds.Origin, nsSize{float64(width), float64(height)}}
+	cgContextDrawImage(ctx, dest, cgImg)
+
+	cgImageRelease(cgImg)
+	cgColorSpaceRelease(colorSpace)
+}
+
+func xgPopupViewAcceptsFirstMouse(self objc.ID, _ objc.SEL, _ objc.ID) bool { return true }
+
+// popupEventLocation returns the event position in top-down view coordinates.
+func popupEventLocation(self, event objc.ID) (int, int) {
+	pt := eventLocationInView(self, event)
+	bounds := objc.Send[nsRect](self, selBounds)
+	return int(pt.X), int(bounds.Size.Height - pt.Y)
+}
+
+func xgPopupHandleMouseButton(self, event objc.ID, button int, down bool) {
+	p, ok := popups[self]
+	if !ok {
+		return
+	}
+	b, known := convertMacMouseButtons(button)
+	if !known {
+		return
+	}
+	x, y := popupEventLocation(self, event)
+	if down {
+		p.mouseButtonDown(b, x, y)
+	} else {
+		p.mouseButtonUp(b, x, y)
+	}
+}
+
+func xgPopupViewMouseDown(self objc.ID, _ objc.SEL, event objc.ID) {
+	xgPopupHandleMouseButton(self, event, 0, true)
+}
+func xgPopupViewRightMouseDown(self objc.ID, _ objc.SEL, event objc.ID) {
+	xgPopupHandleMouseButton(self, event, 1, true)
+}
+func xgPopupViewOtherMouseDown(self objc.ID, _ objc.SEL, event objc.ID) {
+	xgPopupHandleMouseButton(self, event, 2, true)
+}
+func xgPopupViewMouseUp(self objc.ID, _ objc.SEL, event objc.ID) {
+	xgPopupHandleMouseButton(self, event, 0, false)
+}
+func xgPopupViewRightMouseUp(self objc.ID, _ objc.SEL, event objc.ID) {
+	xgPopupHandleMouseButton(self, event, 1, false)
+}
+func xgPopupViewOtherMouseUp(self objc.ID, _ objc.SEL, event objc.ID) {
+	xgPopupHandleMouseButton(self, event, 2, false)
+}
+
+func xgPopupViewMouseMoved(self objc.ID, _ objc.SEL, event objc.ID) {
+	if p, ok := popups[self]; ok {
+		p.mouseMove(popupEventLocation(self, event))
+		setMacCursor(macCursorType(p.cursor))
+	}
+}
+
+func xgPopupViewScrollWheel(self objc.ID, _ objc.SEL, event objc.ID) {
+	p, ok := popups[self]
+	if !ok {
+		return
+	}
+	dx, dy, precise := scrollDelta(event)
+	switch {
+	case dx == 0 && dy == 0:
+	case precise && p.onScroll != nil:
+		p.onScroll(dx, dy)
+	case !precise && p.onWheelFine != nil:
+		p.onWheelFine(dx, dy)
+	}
+}
+
+func xgPopupViewMouseExited(self objc.ID, _ objc.SEL, _ objc.ID) {
+	if p, ok := popups[self]; ok {
+		p.mouseLeave()
+	}
+}
+
+// ShowAt takes top-down global coordinates (see cocoaToTopDownY).
+func (p *popupWindow) ShowAt(x, y, width, height int) {
+	runOnMainSync(func() {
+		if p.closed || width <= 0 || height <= 0 {
+			return
+		}
+		bottom := cocoaToTopDownY(float64(y + height))
+		frame := nsRect{nsPoint{float64(x), bottom}, nsSize{float64(width), float64(height)}}
+		p.win.Send(selSetFrameDisplayAnimate, frame, false, false)
+		p.view.Send(selSetNeedsDisplay, true)
+		p.win.Send(selOrderFront, objc.ID(0))
+	})
+}
+
+func (p *popupWindow) Hide() {
+	runOnMainSync(func() {
+		if p.closed {
+			return
+		}
+		p.win.Send(selOrderOut, objc.ID(0))
+	})
+}
+
+// SetMouseCursor is called on the main thread from the popup's mouse event
+// callbacks, so the cursor is applied right away.
+func (p *popupWindow) SetMouseCursor(cursor MouseCursor) {
+	runOnMainSync(func() {
+		p.cursor = cursor
+		if !p.closed {
+			setMacCursor(macCursorType(cursor))
+		}
+	})
+}
+
+func (p *popupWindow) Update() {
+	runOnMainSync(func() {
+		if p.closed {
+			return
+		}
+		p.view.Send(selSetNeedsDisplay, true)
+	})
+}
+
+func (p *popupWindow) Close() {
+	runOnMainSync(p.close)
+}
+
+func (p *popupWindow) close() {
+	if p.closed {
+		return
+	}
+	p.closed = true
+	delete(popups, p.view)
+	// Hidden and kept for the next popup instead of released: releasing
+	// closed windows crashed inside AppKit (see xgWindowWillClose)
+	p.win.Send(selOrderOut, objc.ID(0))
+	freePopupNatives = append(freePopupNatives, popupNative{win: p.win, view: p.view})
+}

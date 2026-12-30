@@ -1,0 +1,7 @@
+# vgoui
+
+> A desktop UI library in pure Go (no cgo) for Windows, Linux and macOS: immediate mode over a retained frame.
+
+- [AGENTS.md](AGENTS.md): all that is needed to write a program: the rules, the mistakes to avoid, the widgets, recipes that compile
+- [README.md](README.md): what the library is, its state
+- [examples/](examples/examples.go): whole programs: hello, showcase (every widget), data (charts, a data grid, a tree table), charts (a gallery of every kind of chart: markets, trees, flows, polar, calendars, Gantt), tasks, notes, editor, paint, cad, desktop (tray, notifications), files, chat (a messenger), logs (a log viewer of a million lines), kanban (a project board), ide (docked panels, many editors, a command palette, shortcuts recorded), photos (a photo library and editor), wizard (a setup and settings: validation, steps, Hebrew mirrored), mail (a mail client), widgets (widgets of one's own, made outside the library by u.Widget: examples/widgetkit)
